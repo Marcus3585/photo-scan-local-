@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Photo Team 本地找相助手 (硬碟版)</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+
+    <style>
+        @keyframes scan {
+            0% { transform: translateY(-100%); }
+            100% { transform: translateY(100%); }
+        }
+        .animate-scan { animation: scan 2s linear infinite; }
+        .scrollbar-hide::-webkit-scrollbar { display: none; }
+    </style>
+</head>
+<body class="bg-slate-100 font-sans text-slate-800">
+
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // 使用 Github 託管的模型 (若要完全離線，需下載模型到本地資料夾)
+        const MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
+
+        const Icon = ({ d, className }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d={d} /></svg>
+        );
+
+        const Icons = {
+            HardDrive: (props) => <Icon {...props} d="M22 12H2M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11zM6 16h.01M10 16h.01" />,
+            FolderSearch: (props) => <Icon {...props} d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z M12 12l4 4m0-4l-4 4" />,
+            Image: (props) => <Icon {...props} d="M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm-9 12l3-5 5 8H6l4-7zM21 3H3v18h18V3z" />,
+            Brain: (props) => <Icon {...props} d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z" />,
+            Loader: (props) => <svg {...props} xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>,
+            Check: (props) => <Icon {...props} d="M20 6L9 17l-5-5" />,
+            Trash: (props) => <Icon {...props} d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />,
+            Plus: (props) => <Icon {...props} d="M12 5v14M5 12h14" />,
+            Stop: (props) => <Icon {...props} d="M9 9h6v6H9z M21 12a9 9 0 1 1-6.219-8.56" />,
+            Eye: (props) => <Icon {...props} d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z M12 5c-3.866 0-7 3.134-7 7s3.134 7 7 7 7-3.134 7-7-3.134-7-7-7z M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" />
+        };
+
+        function App() {
+            const [modelsLoaded, setModelsLoaded] = useState(false);
+            const [currentStep, setCurrentStep] = useState('setup'); // setup, scanning, results
+            
+            // Reference Data
+            const [referenceImages, setReferenceImages] = useState([]); 
+            const [threshold, setThreshold] = useState(0.45); // 本地版預設稍微嚴格一點
+
+            // Scan Data
+            const [targetFiles, setTargetFiles] = useState([]);
+            const [scanProgress, setScanProgress] = useState(0);
+            const [foundPhotos, setFoundPhotos] = useState([]);
+            const [status, setStatus] = useState('');
+            const [logs, setLogs] = useState([]);
+            
+            const abortControllerRef = useRef(null);
+            const folderInputRef = useRef(null);
+
+            const addLog = (msg, type = 'info') => {
+                const time = new Date().toLocaleTimeString();
+                setLogs(prev => [`[${time}] ${msg}`, ...prev]);
+            };
+
+            // 1. 初始化模型
+            useEffect(() => {
+                const loadModels = async () => {
+                    try {
+                        addLog("正在載入 AI 模型 (首次執行需下載約 10MB)...");
+                        await faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL);
+                        await faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL);
+                        await faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL);
+                        addLog("AI 模型載入完成！", 'success');
+                        setModelsLoaded(true);
+                    } catch (e) {
+                        addLog("模型載入失敗 (請確認網路連線): " + e.message, 'error');
+                        alert("模型載入失敗，請檢查網路連線。");
+                    }
+                };
+                loadModels();
+            }, []);
+
+            // 2. 處理參考圖片 (你要找的人)
+            const handleAddReference = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                e.target.value = ''; // Reset input
+
+                setStatus("正在分析參考圖片...");
+                try {
+                    const imgUrl = URL.createObjectURL(file);
+                    const img = await faceapi.fetchImage(imgUrl);
+                    
+                    // 使用高精度模型
+                    const detection = await faceapi.detectSingleFace(img).withFaceLandmarks().withFaceDescriptor();
+                    
+                    if (detection) {
+                        setReferenceImages(prev => [...prev, {
+                            id: Date.now(),
+                            url: imgUrl,
+                            descriptor: detection.descriptor,
+                            name: file.name
+                        }]);
+                        addLog(`已添加參考圖片: ${file.name}`, 'success');
+                    } else {
+                        alert("無法在這張圖片中偵測到清晰的人臉，請換一張正面照。");
+                    }
+                    setStatus("");
+                } catch (err) {
+                    console.error(err);
+                    alert("分析失敗: " + err.message);
+                }
+            };
+
+            const removeReference = (id) => {
+                setReferenceImages(prev => prev.filter(p => p.id !== id));
+            };
+
+            // 3. 處理目標資料夾選擇
+            const handleFolderSelect = (e) => {
+                const files = Array.from(e.target.files);
+                // 過濾出圖片檔案
+                const imageFiles = files.filter(f => f.type.startsWith('image/'));
+                
+                if (imageFiles.length === 0) {
+                    alert("選擇的資料夾中沒有圖片檔案！");
+                    return;
+                }
+
+                setTargetFiles(imageFiles);
+                addLog(`已選擇資料夾，包含 ${imageFiles.length} 張圖片`);
+                startScanning(imageFiles);
+            };
+
+            // 4. 開始掃描
+            const startScanning = async (filesToScan) => {
+                if (referenceImages.length === 0) {
+                    alert("請先上傳至少一張參考照片（你要找的人）");
+                    return;
+                }
+
+                setCurrentStep('scanning');
+                setFoundPhotos([]);
+                setScanProgress(0);
+                
+                abortControllerRef.current = new AbortController();
+                const signal = abortControllerRef.current.signal;
+
+                let processed = 0;
+                let matches = [];
+
+                addLog(`開始掃描 ${filesToScan.length} 張圖片...`);
+
+                for (const file of filesToScan) {
+                    if (signal.aborted) {
+                        addLog("掃描已手動停止");
+                        break;
+                    }
+
+                    setStatus(`正在分析: ${file.name}`);
+                    processed++;
+                    setScanProgress(Math.floor((processed / filesToScan.length) * 100));
+
+                    try {
+                        const imgUrl = URL.createObjectURL(file);
+                        const img = await faceapi.fetchImage(imgUrl);
+                        
+                        // 偵測圖片中所有臉孔
+                        const detections = await faceapi.detectAllFaces(img, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.4 }))
+                            .withFaceLandmarks()
+                            .withFaceDescriptors();
+
+                        if (detections.length > 0) {
+                            let bestDistance = 1.0;
+
+                            // 比對邏輯
+                            for (const d of detections) {
+                                for (const ref of referenceImages) {
+                                    const dist = faceapi.euclideanDistance(ref.descriptor, d.descriptor);
+                                    if (dist < bestDistance) bestDistance = dist;
+                                }
+                            }
+
+                            if (bestDistance < threshold) {
+                                addLog(`找到匹配！${file.name} (相似度: ${((1-bestDistance)*100).toFixed(1)}%)`, 'success');
+                                matches.push({
+                                    file: file,
+                                    url: imgUrl, // Keep URL for display
+                                    score: Math.floor((1 - bestDistance) * 100),
+                                    path: file.webkitRelativePath || file.name
+                                });
+                                // 即時更新結果
+                                setFoundPhotos(prev => [...prev, {
+                                    file: file,
+                                    url: imgUrl,
+                                    score: Math.floor((1 - bestDistance) * 100),
+                                    path: file.webkitRelativePath || file.name
+                                }]);
+                            }
+                        } else {
+                            // 釋放記憶體 (如果沒找到)
+                            // URL.revokeObjectURL(imgUrl); // 註：為了顯示方便暫不釋放，實際生產環境應注意
+                        }
+
+                    } catch (err) {
+                        // console.error(`無法讀取 ${file.name}`, err);
+                    }
+                }
+
+                setStatus("掃描完成！");
+                setCurrentStep('results');
+            };
+
+            const stopScanning = () => {
+                if (abortControllerRef.current) {
+                    abortControllerRef.current.abort();
+                    setCurrentStep('results');
+                }
+            };
+
+            const resetAll = () => {
+                setTargetFiles([]);
+                setFoundPhotos([]);
+                setScanProgress(0);
+                setCurrentStep('setup');
+                setLogs([]);
+            };
+
+            return (
+                <div className="min-h-screen p-6 flex flex-col items-center max-w-5xl mx-auto">
+                    
+                    {/* Header */}
+                    <div className="w-full bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-6 flex justify-between items-center">
+                        <div className="flex items-center gap-3">
+                            <div className="bg-indigo-600 p-2.5 rounded-xl">
+                                <Icons.HardDrive className="w-6 h-6 text-white" />
+                            </div>
+                            <div>
+                                <h1 className="text-xl font-bold text-slate-900">Photo Team 找相助手</h1>
+                                <div className="flex items-center gap-2">
+                                    <span className="text-xs font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">本地硬碟版</span>
+                                    {!modelsLoaded && <span className="text-xs text-orange-500 flex items-center gap-1"><Icons.Loader className="w-3 h-3 animate-spin"/> 載入模型中...</span>}
+                                    {modelsLoaded && <span className="text-xs text-green-600 flex items-center gap-1"><Icons.Check className="w-3 h-3"/> AI 準備就緒</span>}
+                                </div>
+                            </div>
+                        </div>
+                        <div className="text-right">
+                             <button onClick={resetAll} className="text-sm text-slate-500 hover:text-slate-800 underline">重置所有</button>
+                        </div>
+                    </div>
+
+                    <div className="w-full grid grid-cols-1 lg:grid-cols-3 gap-6">
+                        
+                        {/* Left Panel: Controls */}
+                        <div className="lg:col-span-1 space-y-6">
+                            
+                            {/* Step 1: Reference Photos */}
+                            <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+                                <h3 className="font-bold text-slate-800 mb-3 flex items-center gap-2">
+                                    <span className="bg-slate-800 text-white w-6 h-6 rounded-full flex items-center justify-center text-xs">1</span>
+                                    上傳參考照片
+                                </h3>
+                                <p className="text-xs text-slate-500 mb-4">請上傳你要尋找的人的清晰正面照（可多張）。</p>
+                                
+                                <div className="flex flex-wrap gap-2 mb-4">
+                                    {referenceImages.map(img => (
+                                        <div key={img.id} className="relative w-16 h-16 group">
+                                            <img src={img.url} className="w-full h-full object-cover rounded-lg border border-slate-200" />
+                                            <button onClick={() => removeReference(img.id)} className="absolute -top-1 -right-1 bg-red-500 text-white rounded-full p-0.5 opacity-0 group-hover:opacity-100 transition shadow-md">
+                                                <Icons.Trash className="w-3 h-3" />
+                                            </button>
+                                        </div>
+                                    ))}
+                                    <label className="w-16 h-16 border-2 border-dashed border-slate-300 rounded-lg flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50 transition text-slate-400 hover:text-indigo-500">
+                                        <Icons.Plus className="w-6 h-6" />
+                                        <input type="file" accept="image/*" className="hidden" onChange={handleAddReference} disabled={!modelsLoaded} />
+                                    </label>
+                                </div>
+                            </div>
+
+                            {/* Step 2: Target Folder */}
+                            <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+                                <h3 className="font-bold text-slate-800 mb-3 flex items-center gap-2">
+                                    <span className="bg-slate-800 text-white w-6 h-6 rounded-full flex items-center justify-center text-xs">2</span>
+                                    選擇掃描資料夾
+                                </h3>
+                                <p className="text-xs text-slate-500 mb-4">選擇電腦中的資料夾，系統會自動掃描包含子目錄的所有圖片。</p>
+                                
+                                {currentStep === 'setup' && (
+                                    <div className="space-y-4">
+                                        <div className="flex items-center gap-2 mb-2">
+                                            <span className="text-xs font-medium text-slate-600">靈敏度設定: {threshold}</span>
+                                            <input 
+                                                type="range" min="0.3" max="0.6" step="0.05" 
+                                                value={threshold} 
+                                                onChange={(e) => setThreshold(parseFloat(e.target.value))}
+                                                className="flex-1 h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer"
+                                            />
+                                        </div>
+
+                                        <button 
+                                            onClick={() => folderInputRef.current.click()}
+                                            disabled={referenceImages.length === 0 || !modelsLoaded}
+                                            className={`w-full py-3 px-4 rounded-xl flex items-center justify-center gap-2 font-semibold transition shadow-sm
+                                                ${referenceImages.length > 0 && modelsLoaded 
+                                                    ? 'bg-indigo-600 text-white hover:bg-indigo-700 hover:shadow-md' 
+                                                    : 'bg-slate-100 text-slate-400 cursor-not-allowed'}`}
+                                        >
+                                            <Icons.FolderSearch className="w-5 h-5" />
+                                            選擇資料夾並開始
+                                        </button>
+                                        <input 
+                                            type="file" 
+                                            ref={folderInputRef}
+                                            webkitdirectory="true" 
+                                            directory="true" 
+                                            multiple 
+                                            className="hidden" 
+                                            onChange={handleFolderSelect} 
+                                        />
+                                    </div>
+                                )}
+
+                                {currentStep === 'scanning' && (
+                                    <div className="space-y-4">
+                                        <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
+                                            <div className="h-full bg-indigo-500 transition-all duration-300" style={{ width: `${scanProgress}%` }}></div>
+                                        </div>
+                                        <div className="flex justify-between text-xs text-slate-500">
+                                            <span>進度: {scanProgress}%</span>
+                                            <span>找到: {foundPhotos.length} 張</span>
+                                        </div>
+                                        <p className="text-xs text-slate-600 animate-pulse truncate">{status}</p>
+                                        <button onClick={stopScanning} className="w-full py-2 border border-red-200 text-red-600 rounded-lg hover:bg-red-50 flex items-center justify-center gap-2 text-sm font-medium">
+                                            <Icons.Stop className="w-4 h-4" /> 停止掃描
+                                        </button>
+                                    </div>
+                                )}
+
+                                {currentStep === 'results' && (
+                                    <div className="text-center py-4">
+                                        <div className="text-3xl font-bold text-indigo-600 mb-1">{foundPhotos.length}</div>
+                                        <div className="text-sm text-slate-500">找到的照片</div>
+                                        <button onClick={() => folderInputRef.current.click()} className="mt-4 text-sm text-indigo-600 hover:underline">
+                                            掃描其他資料夾
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+
+                             {/* Logs */}
+                             <div className="bg-slate-900 p-4 rounded-2xl shadow-sm text-slate-400 text-xs font-mono h-48 overflow-y-auto">
+                                {logs.length === 0 && <p className="opacity-50">等待操作...</p>}
+                                {logs.map((log, i) => (
+                                    <div key={i} className="mb-1 border-b border-slate-800 pb-1 last:border-0">{log}</div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Right Panel: Results */}
+                        <div className="lg:col-span-2 bg-white rounded-2xl shadow-sm border border-slate-200 flex flex-col min-h-[600px]">
+                            <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/50 rounded-t-2xl">
+                                <h2 className="font-bold text-slate-700 flex items-center gap-2">
+                                    <Icons.Image className="w-5 h-5" /> 
+                                    搜尋結果 
+                                    {foundPhotos.length > 0 && <span className="bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full text-xs">{foundPhotos.length}</span>}
+                                </h2>
+                            </div>
+                            
+                            <div className="flex-1 p-4 overflow-y-auto bg-slate-50/30">
+                                {foundPhotos.length === 0 ? (
+                                    <div className="h-full flex flex-col items-center justify-center text-slate-300 gap-4">
+                                        {currentStep === 'scanning' ? (
+                                            <div className="relative w-24 h-24">
+                                                <div className="absolute inset-0 border-4 border-slate-200 rounded-full"></div>
+                                                <div className="absolute inset-0 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin"></div>
+                                                <div className="absolute inset-0 flex items-center justify-center">
+                                                    <Icons.Brain className="w-8 h-8 text-indigo-500 animate-pulse" />
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <>
+                                                <Icons.Image className="w-16 h-16 opacity-50" />
+                                                <p>尚未找到相片</p>
+                                            </>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+                                        {foundPhotos.map((photo, idx) => (
+                                            <div key={idx} className="group relative bg-white rounded-xl shadow-sm overflow-hidden hover:shadow-md transition border border-slate-100">
+                                                <div className="aspect-square relative overflow-hidden bg-slate-100">
+                                                    <img src={photo.url} alt={photo.file.name} className="w-full h-full object-cover transition duration-500 group-hover:scale-110" />
+                                                    <div className="absolute top-2 right-2 bg-black/60 backdrop-blur text-white text-[10px] px-1.5 py-0.5 rounded">
+                                                        {photo.score}%
+                                                    </div>
+                                                </div>
+                                                <div className="p-2">
+                                                    <p className="text-xs font-medium text-slate-700 truncate" title={photo.file.name}>{photo.file.name}</p>
+                                                    <p className="text-[10px] text-slate-400 truncate" title={photo.path}>{photo.path}</p>
+                                                    <a 
+                                                        href={photo.url} 
+                                                        target="_blank" 
+                                                        className="mt-2 w-full flex items-center justify-center gap-1 bg-indigo-50 text-indigo-600 hover:bg-indigo-100 py-1.5 rounded text-xs font-medium transition"
+                                                    >
+                                                        <Icons.Eye className="w-3 h-3" /> 查看大圖
+                                                    </a>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                    </div>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
